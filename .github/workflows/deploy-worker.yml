@@ -19,6 +19,7 @@ name: Deploy Worker
 #       uses: abnormalhq/.github/.github/workflows/deploy-worker.yml@main
 #       with:
 #         build: pnpm exec opennextjs-cloudflare build
+#         live-urls: https://example.abnormalhq.com/ https://example.abnormalhq.com/zh
 #       secrets:
 #         CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 #
@@ -45,6 +46,12 @@ on:
         description: The Cloudflare account that holds the Worker; it is not a secret.
         type: string
         default: 91f8270e2c2a8a362bd73c50b1ba66e2
+      live-urls:
+        description: >-
+          Pages of the live site to ask once the deployment is up, separated by spaces (https only); the job fails when one still answers
+          with a 5xx or not at all two minutes later. Empty skips the check.
+        type: string
+        default: ""
     secrets:
       CLOUDFLARE_API_TOKEN:
         required: true
@@ -162,6 +169,7 @@ jobs:
         run: bash -e -o pipefail -c "$BUILD"
       # Main may have moved on while this run built. Then the newer commit's own run deploys it, and this one stops without uploading.
       - name: Deploy
+        id: deploy
         if: steps.pick.outputs.deploy == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -172,4 +180,39 @@ jobs:
             echo "::notice title=Deploy::$DEPLOY_COMMIT is no longer main's latest commit ($tip). Nothing was uploaded; the newer commit's run deploys it."
             exit 0
           fi
+          echo "uploaded=true" >> "$GITHUB_OUTPUT"
           pnpm cf:deploy
+      # CI builds and checks the Worker without production's bindings, variables and secrets, so a release can pass every check and
+      # still fail on the live site, as mail's console did on 2026-12-07. This asks the pages the caller names, asks a failing one again
+      # every 10 seconds for two minutes while the new version reaches every Cloudflare location, and fails the run when one still
+      # answers with a 5xx or not at all. A redirect or a 4xx passes (a sign-in wall or a bot check in front of the site answers one).
+      # It only reports: the failed run's mail is the alarm, and rolling back is a person's call (the caller's deployment docs).
+      - name: Check the live site
+        if: steps.deploy.outputs.uploaded == 'true' && inputs.live-urls != ''
+        env:
+          LIVE_URLS: ${{ inputs.live-urls }}
+          DOCS: ${{ inputs.docs }}
+        run: |
+          read -r -a pending <<< "$LIVE_URLS"
+          for url in "${pending[@]}"; do
+            case "$url" in
+              https://*) ;;
+              *) echo "::error title=Deploy::live-urls takes https URLs only, not $url."; exit 1 ;;
+            esac
+          done
+          deadline=$((SECONDS + 120))
+          while :; do
+            failing=()
+            for url in "${pending[@]}"; do
+              code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -A abnormalhq-deploy-check "$url" || true)"
+              echo "$url: $code"
+              if [ "$code" = "000" ] || [ "$code" -ge 500 ]; then failing+=("$url"); fi
+            done
+            if [ "${#failing[@]}" -eq 0 ]; then exit 0; fi
+            if [ $((SECONDS + 10)) -gt "$deadline" ]; then
+              echo "::error title=Deploy::The live site still fails two minutes after the deployment: ${failing[*]}. Look at the Worker's logs, then fix forward or roll back ($DOCS)."
+              exit 1
+            fi
+            sleep 10
+            pending=("${failing[@]}")
+          done
