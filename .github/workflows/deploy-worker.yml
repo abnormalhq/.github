@@ -215,7 +215,7 @@ jobs:
               fi
               echo "$url: $code"
               if [ "$code" != "no answer" ] && [ "$code" -lt 500 ]; then return 0; fi
-              if [ $((SECONDS + 10)) -gt "$deadline" ]; then return 1; fi
+              if [ $((SECONDS + 10)) -ge "$deadline" ]; then return 1; fi
               sleep 10
             done
           }
@@ -232,11 +232,3 @@ jobs:
             echo "::error title=Deploy::The live site still fails two minutes after the deployment: ${failing[*]}. Look at the Worker's logs, then fix forward or roll back ($DOCS)."
             exit 1
           fi
-            if [ "${#failing[@]}" -eq 0 ]; then exit 0; fi
-            if [ $((SECONDS + 10)) -gt "$deadline" ]; then
-              echo "::error title=Deploy::The live site still fails two minutes after the deployment: ${failing[*]}. Look at the Worker's logs, then fix forward or roll back ($DOCS)."
-              exit 1
-            fi
-            sleep 10
-            pending=("${failing[@]}")
-          done
