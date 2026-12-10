@@ -1,0 +1,69 @@
+name: PR title
+
+# Shared by every abnormalhq repository that squash-merges pull requests: the title becomes the commit message on main, so it
+# is checked against the calling repository's own commitlint.config.mjs. A repository's .husky/commit-msg only checks commits
+# made locally. Call it from the repository's own workflow, which keeps the trigger and the concurrency group:
+#
+#   on:
+#     pull_request:
+#       types: [opened, edited, synchronize, reopened]
+#       branches: [main]
+#   jobs:
+#     pr-title:
+#       uses: abnormalhq/.github/.github/workflows/pr-title.yml@main
+#
+# The check then reports as "pr-title / commitlint". The title is handed to commitlint through an environment variable, never
+# pasted into the script, so a title cannot inject shell.
+on:
+  workflow_call:
+    inputs:
+      install-filter:
+        description: A pnpm --filter for the workspace package that holds commitlint (mail installs only its root); empty installs everything.
+        type: string
+        default: ""
+      working-directory:
+        description: The directory that holds package.json, the lockfile, .node-version and commitlint.config.mjs (nodus keeps them in web).
+        type: string
+        default: "."
+      runs-on:
+        description: The runner.
+        type: string
+        default: blacksmith-2vcpu-ubuntu-2404
+
+permissions:
+  contents: read
+
+jobs:
+  commitlint:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      # Checks out the calling repository, whose commitlint config and lockfile are used.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # No version: pnpm/action-setup reads the packageManager field of package.json.
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: ${{ inputs.working-directory }}/package.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: ${{ inputs.working-directory }}/.node-version
+          cache: pnpm
+          cache-dependency-path: ${{ inputs.working-directory }}/pnpm-lock.yaml
+      - name: Install dependencies
+        env:
+          INSTALL_FILTER: ${{ inputs.install-filter }}
+        run: |
+          if [ -n "$INSTALL_FILTER" ]; then
+            pnpm install --frozen-lockfile --filter "$INSTALL_FILTER"
+          else
+            pnpm install --frozen-lockfile
+          fi
+      - name: Check the title with commitlint
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: printf '%s\n' "$PR_TITLE" | pnpm exec commitlint
