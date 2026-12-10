@@ -35,6 +35,12 @@ permissions:
 
 jobs:
   commitlint:
+    # Dependabot writes its own titles from the repository's dependabot.yml (the type and scope come from commit-message there), and a
+    # grouped update names the group, the package and the directory, which runs past 100 characters ("chore(deps): bump playwright-core
+    # from 1.65.1 to 1.65.2 in /core in the npm-production group across 1 directory", 111). Nobody can shorten it, so the check failed
+    # on every such pull request until someone retitled it by hand: 28 failed runs across the repositories in the 30 days to
+    # 2026-12-10. Its titles are not checked. A skipped job reports success, so the required "pr-title / commitlint" stays satisfied.
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 5
     defaults:
