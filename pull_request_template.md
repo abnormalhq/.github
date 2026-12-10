@@ -4,7 +4,7 @@
 
 ## How it was tested
 
-<!-- The checks you ran (for example `pnpm check`) and anything you tried by hand. -->
+<!-- The checks you ran (for example `pnpm check`), anything you tried by hand, and what you could not verify. -->
 
 ## Notes for the reviewer
 

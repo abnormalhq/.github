@@ -1,0 +1,175 @@
+name: Deploy Worker
+
+# Deploys a site's Worker from GitHub Actions once CI has passed for main's latest commit (abnormalhq, status and ui; mail has its
+# own workflow, since it deploys three Workers in order). Call it from the repository's own workflow, which keeps the trigger and the
+# concurrency group:
+#
+#   on:
+#     workflow_run:
+#       workflows: [CI]
+#       types: [completed]
+#       branches: [main]
+#     workflow_dispatch:
+#   concurrency: ... (see a caller: one deployment at a time, never cancelled halfway)
+#   jobs:
+#     deploy:
+#       permissions:
+#         contents: read
+#         actions: read
+#       uses: abnormalhq/.github/.github/workflows/deploy-worker.yml@main
+#       with:
+#         build: pnpm exec opennextjs-cloudflare build
+#       secrets:
+#         CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+#
+# The calling repository needs a workflow named CI in .github/workflows/ci.yml that runs on push to main, a `pnpm cf:deploy` script
+# that uploads what the build step wrote, and the CLOUDFLARE_API_TOKEN secret. At its root it needs a `.node-version` file (an
+# .nvmrc is not read) and a `packageManager` field in package.json, which pick the Node.js and pnpm versions. Its Worker must not also be connected to Workers
+# Builds, or every push deploys twice. To stop deployments for a while, disable the calling workflow under Actions.
+on:
+  workflow_call:
+    inputs:
+      build:
+        description: The build command; CI has already run the checks on this commit, so only the build is repeated.
+        type: string
+        required: true
+      timeout-minutes:
+        description: The deploy job's time limit.
+        type: number
+        default: 15
+      docs:
+        description: Where the calling repository documents its deployment, named in error messages.
+        type: string
+        default: the README
+      account-id:
+        description: The Cloudflare account that holds the Worker; it is not a secret.
+        type: string
+        default: 91f8270e2c2a8a362bd73c50b1ba66e2
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  NEXT_TELEMETRY_DISABLED: 1
+  CLOUDFLARE_ACCOUNT_ID: ${{ inputs.account-id }}
+
+jobs:
+  # Picks main's latest commit and checks that CI passed for its push to main. Only a push's CI counts (abnormalhq's storefront
+  # contract check compares a commit with the one before it, which CI started by hand cannot), so the sites deploy the same way.
+  # When it has not passed yet, the run ends without deploying: that commit's CI starts the calling workflow again when it passes.
+  resolve:
+    # The same conditions as the callers' concurrency group. In a called workflow `github` is the caller's context.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      commit: ${{ steps.tip.outputs.commit }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check that the Cloudflare token is set
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          DOCS: ${{ inputs.docs }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error title=Deploy::The secret CLOUDFLARE_API_TOKEN is not shared with this repository ($DOCS)."
+            exit 1
+          fi
+      - name: Pick main's latest commit that CI passed
+        id: tip
+        run: |
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$tip&branch=main&event=push&status=success" \
+            --jq .total_count)"
+          if [ "$passed" = "0" ]; then
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error title=Deploy::CI has not passed for main's latest commit $tip. Nothing was deployed; its CI starts this workflow when it passes."
+              exit 1
+            fi
+            echo "::notice title=Deploy::CI has not passed yet for main's latest commit $tip. Nothing was deployed; its CI starts this workflow when it passes."
+            exit 0
+          fi
+          echo "commit=$tip" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: resolve
+    if: needs.resolve.outputs.commit != ''
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      # Picks main's latest commit again, so that "Re-run failed jobs" on an older run, which keeps that run's resolve output, still
+      # deploys main's latest commit when it replaces a waiting run. When main has moved on and its latest commit's push CI has not
+      # passed yet, the run builds and deploys nothing: that commit's CI starts the calling workflow when it passes.
+      - name: Pick main's latest commit that CI passed
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESOLVED_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$tip&branch=main&event=push&status=success" \
+            --jq .total_count)"
+          # A commit deploys only while CI has passed for its push, checked again here even when it is the commit resolve picked.
+          if [ "$passed" = "0" ]; then
+            if [ "$tip" = "$RESOLVED_COMMIT" ]; then
+              echo "::warning title=Deploy::No passing CI run for $tip's push is left. Nothing was deployed."
+            else
+              echo "::notice title=Deploy::$RESOLVED_COMMIT is no longer main's latest commit ($tip). Nothing was deployed; $tip's CI starts this workflow when it passes."
+            fi
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "DEPLOY_COMMIT=$tip" >> "$GITHUB_ENV"
+          echo "deploy=true" >> "$GITHUB_OUTPUT"
+      - name: Check out source
+        if: steps.pick.outputs.deploy == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.DEPLOY_COMMIT }}
+          persist-credentials: false
+      - name: Set up pnpm
+        if: steps.pick.outputs.deploy == 'true'
+        uses: pnpm/action-setup@v6
+      - name: Set up Node.js
+        if: steps.pick.outputs.deploy == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - name: Install dependencies
+        if: steps.pick.outputs.deploy == 'true'
+        run: pnpm install --frozen-lockfile
+      # The Cloudflare token is not in this step's environment, nor in the install's.
+      - name: Build
+        if: steps.pick.outputs.deploy == 'true'
+        env:
+          BUILD: ${{ inputs.build }}
+        # -e and pipefail: a failing command anywhere in the build stops the job, not only the last one.
+        run: bash -e -o pipefail -c "$BUILD"
+      # Main may have moved on while this run built. Then the newer commit's own run deploys it, and this one stops without uploading.
+      - name: Deploy
+        if: steps.pick.outputs.deploy == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          if [ "$tip" != "$DEPLOY_COMMIT" ]; then
+            echo "::notice title=Deploy::$DEPLOY_COMMIT is no longer main's latest commit ($tip). Nothing was uploaded; the newer commit's run deploys it."
+            exit 0
+          fi
+          pnpm cf:deploy
