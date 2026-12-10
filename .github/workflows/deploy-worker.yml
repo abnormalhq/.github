@@ -23,7 +23,8 @@ name: Deploy Worker
 #         CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 #
 # The calling repository needs a workflow named CI in .github/workflows/ci.yml that runs on push to main, a `pnpm cf:deploy` script
-# that uploads what the build step wrote, and the CLOUDFLARE_API_TOKEN secret. Its Worker must not also be connected to Workers
+# that uploads what the build step wrote, and the CLOUDFLARE_API_TOKEN secret. At its root it needs a `.node-version` file (an
+# .nvmrc is not read) and a `packageManager` field in package.json, which pick the Node.js and pnpm versions. Its Worker must not also be connected to Workers
 # Builds, or every push deploys twice. To stop deployments for a while, disable the calling workflow under Actions.
 on:
   workflow_call:
@@ -122,8 +123,13 @@ jobs:
           tip="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
           passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$tip&branch=main&event=push&status=success" \
             --jq .total_count)"
-          if [ "$passed" = "0" ] && [ "$tip" != "$RESOLVED_COMMIT" ]; then
-            echo "::notice title=Deploy::$RESOLVED_COMMIT is no longer main's latest commit ($tip). Nothing was deployed; $tip's CI starts this workflow when it passes."
+          # A commit deploys only while CI has passed for its push, checked again here even when it is the commit resolve picked.
+          if [ "$passed" = "0" ]; then
+            if [ "$tip" = "$RESOLVED_COMMIT" ]; then
+              echo "::warning title=Deploy::No passing CI run for $tip's push is left. Nothing was deployed."
+            else
+              echo "::notice title=Deploy::$RESOLVED_COMMIT is no longer main's latest commit ($tip). Nothing was deployed; $tip's CI starts this workflow when it passes."
+            fi
             echo "deploy=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -152,7 +158,8 @@ jobs:
         if: steps.pick.outputs.deploy == 'true'
         env:
           BUILD: ${{ inputs.build }}
-        run: bash -c "$BUILD"
+        # -e and pipefail: a failing command anywhere in the build stops the job, not only the last one.
+        run: bash -e -o pipefail -c "$BUILD"
       # Main may have moved on while this run built. Then the newer commit's own run deploys it, and this one stops without uploading.
       - name: Deploy
         if: steps.pick.outputs.deploy == 'true'
