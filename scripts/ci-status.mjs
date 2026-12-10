@@ -10,7 +10,8 @@
  * - the last N days: failed runs per workflow, on main and on other branches (a failure on main is a flaky test or a broken
  *   deployment far more often than one on a pull request's branch, which is mostly work in progress);
  * - re-runs that passed: runs whose first attempt failed and a later one passed, which the run list shows as green and which are
- *   the clearest sign of a flaky test. GitHub lists at most 1,000 runs per query, so this part covers the newest 1,000 runs only.
+ *   the clearest sign of a flaky test. GitHub lists at most 1,000 runs per query, so in a busier window this part covers the
+ *   newest 1,000 runs only, and says so; failure counts past 1,000 are shown as a lower bound.
  *
  * Usage: node scripts/ci-status.mjs [--days=30] [--org=abnormalhq] [repository...]
  * With no repositories it takes every repository of the organization that is not archived.
@@ -45,16 +46,24 @@ function api(path) {
   return JSON.parse(execFileSync("gh", ["api", path], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
 }
 
-/** Every page of a runs listing, up to GitHub's 1,000-result limit. */
+/**
+ * Every page of a runs listing, up to GitHub's 1,000-result limit; `capped` says when the listing had more than that, so a count
+ * built from it is a lower bound.
+ */
 function allRuns(path) {
   const runs = [];
+  let total = 0;
   for (let page = 1; page <= 10; page += 1) {
     const body = api(`${path}${path.includes("?") ? "&" : "?"}per_page=100&page=${page}`);
+    total = body.total_count;
     runs.push(...body.workflow_runs);
     if (body.workflow_runs.length < 100) break;
   }
-  return runs;
+  return { runs, capped: total > runs.length };
 }
+
+/** The conclusions that make a run red; each is its own `status` filter in the API. */
+const RED = ["failure", "timed_out", "startup_failure"];
 
 /** The failed runs of a window grouped by workflow, split into main and other branches. */
 export function summarizeFailures(runs) {
@@ -74,7 +83,7 @@ export function summarizeFailures(runs) {
 
 /** Whether a run's latest attempt is red. */
 export function isRed(conclusion) {
-  return ["failure", "timed_out", "startup_failure"].includes(conclusion);
+  return RED.includes(conclusion);
 }
 
 /** A table cell: pipes escaped, and Dependabot's update jobs, which name every module they bump, cut to a readable length. */
@@ -87,23 +96,33 @@ function repoReport(org, repo, since) {
   const lines = [`## ${repo}`, ""];
   const window = `created=>=${since}`;
   const total = api(`repos/${org}/${repo}/actions/runs?${window}&per_page=1`).total_count;
-  const failed = allRuns(`repos/${org}/${repo}/actions/runs?${window}&status=failure`);
+  const listings = RED.map((status) => allRuns(`repos/${org}/${repo}/actions/runs?${window}&status=${status}`));
+  const failed = listings.flatMap((listing) => listing.runs);
+  const capped = listings.some((listing) => listing.capped);
 
   // Each active workflow's latest run on main; a workflow that never runs on main (pull requests only) has none.
   const workflows = api(`repos/${org}/${repo}/actions/workflows?per_page=100`).workflows.filter((w) => w.state === "active");
   const latest = [];
   for (const workflow of workflows) {
     const [run] = api(`repos/${org}/${repo}/actions/workflows/${workflow.id}/runs?branch=main&per_page=1`).workflow_runs;
-    if (run && run.status === "completed") latest.push(run);
+    if (run) latest.push(run);
   }
-  latest.sort((a, b) => Number(isRed(b.conclusion)) - Number(isRed(a.conclusion)) || a.name.localeCompare(b.name));
-  const red = latest.filter((run) => isRed(run.conclusion));
+  const link = (run) => `[${cell(run.name)}](${run.html_url})`;
+  const red = latest.filter((run) => run.status === "completed" && isRed(run.conclusion));
+  const running = latest.filter((run) => run.status !== "completed");
+  // Neither red nor green: cancelled, skipped, neutral, action_required, stale.
+  const other = latest.filter((run) => run.status === "completed" && !isRed(run.conclusion) && run.conclusion !== "success");
+  const state = [];
+  if (red.length > 0) state.push(`**${red.length} red**: ${red.map(link).join(", ")}`);
+  if (running.length > 0) state.push(`${running.length} still running: ${running.map(link).join(", ")}`);
+  if (other.length > 0)
+    state.push(`${other.length} ended otherwise: ${other.map((run) => `${link(run)} (${run.conclusion})`).join(", ")}`);
   lines.push(
-    red.length === 0
-      ? `main: all ${latest.length} workflows green.`
-      : `main: **${red.length} red**: ${red.map((run) => `[${cell(run.name)}](${run.html_url})`).join(", ")}.`,
+    state.length === 0 ? `main: all ${latest.length} workflows green.` : `main: ${state.join("; ")}.`,
     "",
-    `Last runs: ${total}, failed: ${failed.length} (${total ? ((failed.length / total) * 100).toFixed(1) : "0.0"}%).`,
+    capped
+      ? `Runs in the window: ${total}, failed: more than ${failed.length} (GitHub lists 1,000 per query; narrow --days for exact counts).`
+      : `Runs in the window: ${total}, failed: ${failed.length} (${total ? ((failed.length / total) * 100).toFixed(1) : "0.0"}%).`,
     "",
   );
 
@@ -117,12 +136,14 @@ function repoReport(org, repo, since) {
     lines.push("");
   }
 
-  const rerun = allRuns(`repos/${org}/${repo}/actions/runs?${window}`).filter(
-    (run) => run.run_attempt > 1 && run.conclusion === "success",
-  );
+  // A whole workflow can be re-run after it passed, so only a run whose first attempt was red counts.
+  const recent = allRuns(`repos/${org}/${repo}/actions/runs?${window}`);
+  const rerun = recent.runs
+    .filter((run) => run.run_attempt > 1 && run.conclusion === "success")
+    .filter((run) => isRed(api(`repos/${org}/${repo}/actions/runs/${run.id}/attempts/1`).conclusion));
   if (rerun.length > 0) {
     lines.push(
-      `Passed only on a re-run (likely flaky): ${rerun
+      `Passed only on a re-run (likely flaky${recent.capped ? ", newest 1,000 runs only" : ""}): ${rerun
         .map((run) => `[${cell(run.name)} ${run.created_at.slice(0, 10)}](${run.html_url}/attempts/1)`)
         .join(", ")}.`,
       "",
@@ -131,12 +152,22 @@ function repoReport(org, repo, since) {
   return { lines, red: red.length };
 }
 
+/** Every repository of the organization, page by page. */
+function orgRepos(org) {
+  const repos = [];
+  for (let page = 1; ; page += 1) {
+    const batch = api(`orgs/${org}/repos?per_page=100&type=all&page=${page}`);
+    repos.push(...batch);
+    if (batch.length < 100) return repos;
+  }
+}
+
 export function main(argv = process.argv.slice(2), now = new Date()) {
   const { days, org, repos } = parseArgs(argv);
   const names =
     repos.length > 0
       ? repos
-      : api(`orgs/${org}/repos?per_page=100&type=all`)
+      : orgRepos(org)
           .filter((repo) => !repo.archived)
           .map((repo) => repo.name)
           .sort();
@@ -147,7 +178,7 @@ export function main(argv = process.argv.slice(2), now = new Date()) {
     `# CI status, ${org}`,
     "",
     `${now.toISOString().slice(0, 16).replace("T", " ")} UTC, failures since ${since}. ` +
-      (red === 0 ? "Every workflow's latest run on main is green." : `**${red} workflows are red on main.**`),
+      (red === 0 ? "Every workflow's latest run on main is green." : `**${red} ${red === 1 ? "workflow is" : "workflows are"} red on main.**`),
     "",
   ];
   return [...header, ...sections.flatMap((section) => section.lines)].join("\n");
