@@ -101,7 +101,12 @@ function repoReport(org, repo, since) {
   const capped = listings.some((listing) => listing.capped);
 
   // Each active workflow's latest run on main; a workflow that never runs on main (pull requests only) has none.
-  const workflows = api(`repos/${org}/${repo}/actions/workflows?per_page=100`).workflows.filter((w) => w.state === "active");
+  const workflows = [];
+  for (let page = 1; ; page++) {
+    const batch = api(`repos/${org}/${repo}/actions/workflows?per_page=100&page=${page}`).workflows;
+    workflows.push(...batch.filter((w) => w.state === "active"));
+    if (batch.length < 100) break;
+  }
   const latest = [];
   for (const workflow of workflows) {
     const [run] = api(`repos/${org}/${repo}/actions/workflows/${workflow.id}/runs?branch=main&per_page=1`).workflow_runs;
@@ -149,7 +154,7 @@ function repoReport(org, repo, since) {
       "",
     );
   }
-  return { lines, red: red.length };
+  return { lines, red: red.length, green: state.length === 0 };
 }
 
 /** Every repository of the organization, page by page. */
@@ -178,7 +183,11 @@ export function main(argv = process.argv.slice(2), now = new Date()) {
     `# CI status, ${org}`,
     "",
     `${now.toISOString().slice(0, 16).replace("T", " ")} UTC, failures since ${since}. ` +
-      (red === 0 ? "Every workflow's latest run on main is green." : `**${red} ${red === 1 ? "workflow is" : "workflows are"} red on main.**`),
+      (red > 0
+        ? `**${red} ${red === 1 ? "workflow is" : "workflows are"} red on main.**`
+        : sections.every((section) => section.green)
+          ? "Every workflow's latest run on main is green."
+          : "No workflow is red on main, but some latest runs are still running or ended otherwise."),
     "",
   ];
   return [...header, ...sections.flatMap((section) => section.lines)].join("\n");
