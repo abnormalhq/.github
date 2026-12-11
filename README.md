@@ -17,7 +17,8 @@ Organization-wide defaults for [abnormalhq](https://github.com/abnormalhq).
 
 The two workflows are called from each repository's own workflow (`uses: abnormalhq/.github/.github/workflows/<file>@main`), which keeps its trigger; their headers show how. A change to them reaches every caller on its next run, so try one on a single repository first.
 
-`node scripts/ci-status.mjs` (Node.js 22 or later and a signed-in `gh` that can read the repositories) answers "is anything red, and what keeps failing" for the whole organization in one page; `--days=7` narrows the window and repository names narrow the list. It takes a few minutes, since it reads every repository's runs. A run that failed and then passed on a re-run shows green in GitHub's list but is listed here, since it is the clearest sign of a flaky test. GitHub returns at most 1,000 runs per query: in a busier window the re-run list covers the newest 1,000 runs only and the failure count is shown as a lower bound, so narrow `--days` for a complete picture. Without repository names it first lists the organization's repositories (`orgs/<org>/repos`); where that endpoint is refused (the cloud sessions' GitHub proxy refuses it), name the repositories instead, which needs only read access to their Actions.
+`node scripts/ci-status.mjs` prints every repository's CI state on one page; [scripts/README.md](scripts/README.md) covers its
+options and limits.
 
 GitHub uses a file here only for a repository that has no file of the same kind of its own (in its root, `docs/` or `.github/`). A repository that needs something different adds its own copy, which replaces this one for that repository only; issue templates are replaced as a whole folder, not form by form.
 
