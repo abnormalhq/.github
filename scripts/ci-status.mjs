@@ -42,7 +42,7 @@ export function parseArgs(args) {
 }
 
 /** GET through `gh api`, which carries the CLI's sign-in (and any proxy it is set up with). */
-function api(path) {
+function githubApi(path) {
   return JSON.parse(execFileSync("gh", ["api", path], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
 }
 
@@ -50,7 +50,7 @@ function api(path) {
  * Every page of a runs listing, up to GitHub's 1,000-result limit; `capped` says when the listing had more than that, so a count
  * built from it is a lower bound.
  */
-function allRuns(path) {
+function allRuns(api, path) {
   const runs = [];
   let total = 0;
   for (let page = 1; page <= 10; page += 1) {
@@ -92,11 +92,11 @@ function cell(text) {
   return value.length > 80 ? `${value.slice(0, 79)}…` : value;
 }
 
-function repoReport(org, repo, since) {
+function repoReport(api, org, repo, since) {
   const lines = [`## ${repo}`, ""];
   const window = `created=>=${since}`;
   const total = api(`repos/${org}/${repo}/actions/runs?${window}&per_page=1`).total_count;
-  const listings = RED.map((status) => allRuns(`repos/${org}/${repo}/actions/runs?${window}&status=${status}`));
+  const listings = RED.map((status) => allRuns(api, `repos/${org}/${repo}/actions/runs?${window}&status=${status}`));
   const failed = listings.flatMap((listing) => listing.runs);
   const capped = listings.some((listing) => listing.capped);
 
@@ -108,9 +108,11 @@ function repoReport(org, repo, since) {
     if (batch.length < 100) break;
   }
   const latest = [];
+  const missing = [];
   for (const workflow of workflows) {
     const [run] = api(`repos/${org}/${repo}/actions/workflows/${workflow.id}/runs?branch=main&per_page=1`).workflow_runs;
     if (run) latest.push(run);
+    else missing.push(cell(workflow.name ?? workflow.id));
   }
   const link = (run) => `[${cell(run.name)}](${run.html_url})`;
   const red = latest.filter((run) => run.status === "completed" && isRed(run.conclusion));
@@ -122,8 +124,11 @@ function repoReport(org, repo, since) {
   if (running.length > 0) state.push(`${running.length} still running: ${running.map(link).join(", ")}`);
   if (other.length > 0)
     state.push(`${other.length} ended otherwise: ${other.map((run) => `${link(run)} (${run.conclusion})`).join(", ")}`);
+  if (latest.length === 0) state.push("no run data");
+  else if (state.length === 0) state.push(`all ${latest.length} observed workflows green`);
+  if (missing.length) state.push(`no main run (may be PR-only): ${missing.join(", ")}`);
   lines.push(
-    state.length === 0 ? `main: all ${latest.length} workflows green.` : `main: ${state.join("; ")}.`,
+    `main: ${state.join("; ")}.`,
     "",
     capped
       ? `Runs in the window: ${total}, failed: more than ${failed.length} (GitHub lists 1,000 per query; narrow --days for exact counts).`
@@ -142,7 +147,7 @@ function repoReport(org, repo, since) {
   }
 
   // A whole workflow can be re-run after it passed, so only a run whose first attempt was red counts.
-  const recent = allRuns(`repos/${org}/${repo}/actions/runs?${window}`);
+  const recent = allRuns(api, `repos/${org}/${repo}/actions/runs?${window}`);
   const rerun = recent.runs
     .filter((run) => run.run_attempt > 1 && run.conclusion === "success")
     .filter((run) => isRed(api(`repos/${org}/${repo}/actions/runs/${run.id}/attempts/1`).conclusion));
@@ -154,11 +159,11 @@ function repoReport(org, repo, since) {
       "",
     );
   }
-  return { lines, red: red.length, green: state.length === 0 };
+  return { lines, red: red.length, unsettled: running.length + other.length, noData: latest.length === 0 || missing.length > 0 };
 }
 
 /** Every repository of the organization, page by page. */
-function orgRepos(org) {
+function orgRepos(api, org) {
   const repos = [];
   for (let page = 1; ; page += 1) {
     const batch = api(`orgs/${org}/repos?per_page=100&type=all&page=${page}`);
@@ -167,27 +172,30 @@ function orgRepos(org) {
   }
 }
 
-export function main(argv = process.argv.slice(2), now = new Date()) {
+export function main(argv = process.argv.slice(2), now = new Date(), api = githubApi) {
   const { days, org, repos } = parseArgs(argv);
   const names =
     repos.length > 0
       ? repos
-      : orgRepos(org)
+      : orgRepos(api, org)
           .filter((repo) => !repo.archived)
           .map((repo) => repo.name)
           .sort();
   const since = new Date(now.getTime() - days * 86_400_000).toISOString().slice(0, 10);
-  const sections = names.map((repo) => repoReport(org, repo, since));
+  const sections = names.map((repo) => repoReport(api, org, repo, since));
   const red = sections.reduce((sum, section) => sum + section.red, 0);
+  const gaps = names.filter((_, i) => sections[i].noData);
+  const summary = [];
+  if (!sections.length) summary.push("No repositories to report.");
+  if (red) summary.push(`**${red} ${red === 1 ? "workflow is" : "workflows are"} red on main.**`);
+  if (sections.some((section) => section.unsettled))
+    summary.push("Some latest runs are still running or ended otherwise.");
+  if (gaps.length) summary.push(`Missing main run data for: ${gaps.join(", ")}.`);
+  if (!summary.length) summary.push("Every workflow's latest run on main is green.");
   const header = [
     `# CI status, ${org}`,
     "",
-    `${now.toISOString().slice(0, 16).replace("T", " ")} UTC, failures since ${since}. ` +
-      (red > 0
-        ? `**${red} ${red === 1 ? "workflow is" : "workflows are"} red on main.**`
-        : sections.every((section) => section.green)
-          ? "Every workflow's latest run on main is green."
-          : "No workflow is red on main, but some latest runs are still running or ended otherwise."),
+    `${now.toISOString().slice(0, 16).replace("T", " ")} UTC, failures since ${since}. ${summary.join(" ")}`,
     "",
   ];
   return [...header, ...sections.flatMap((section) => section.lines)].join("\n");
