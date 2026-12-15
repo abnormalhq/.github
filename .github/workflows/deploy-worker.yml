@@ -160,6 +160,13 @@ jobs:
       - name: Install dependencies
         if: steps.pick.outputs.deploy == 'true'
         run: pnpm install --frozen-lockfile
+      # Only use the compiler cache CI saved for this exact commit on main.
+      - name: Restore the Next.js build cache
+        if: steps.pick.outputs.deploy == 'true' && hashFiles('next.config.*') != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: .next/cache
+          key: nextjs-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', '.node-version') }}-${{ env.DEPLOY_COMMIT }}
       # The Cloudflare token is not in this step's environment, nor in the install's.
       - name: Build
         if: steps.pick.outputs.deploy == 'true'
