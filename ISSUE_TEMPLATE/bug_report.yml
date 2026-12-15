@@ -33,7 +33,7 @@ body:
     id: where
     attributes:
       label: Where
-      description: The page address, or the app and its version.
+      description: The affected product, version and page path. Omit query strings and private links.
       placeholder: https://webmail.abnormalhq.com/…, Abnormal Mail 0.12.0 on macOS 26, …
   - type: textarea
     id: environment
@@ -43,4 +43,4 @@ body:
     id: logs
     attributes:
       label: Logs or screenshots
-      description: Remove anything private first.
+      description: Use a synthetic example. Remove secrets, cookies, message contents and private identifiers. Omit raw HAR files, backups, credential exports and login configuration.
