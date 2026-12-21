@@ -46,6 +46,16 @@ function githubApi(path) {
   return JSON.parse(execFileSync("gh", ["api", path], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
 }
 
+/** Repository and workflow endpoints return at most 100 entries per page. */
+function allPages(fetchPage) {
+  const entries = [];
+  for (let page = 1; ; page++) {
+    const batch = fetchPage(page);
+    entries.push(...batch);
+    if (batch.length < 100) return entries;
+  }
+}
+
 /**
  * Every page of a runs listing, up to GitHub's 1,000-result limit; `capped` says when the listing had more than that, so a count
  * built from it is a lower bound.
@@ -54,12 +64,12 @@ function allRuns(api, path) {
   const runs = [];
   let total = 0;
   for (let page = 1; page <= 10; page += 1) {
-    const body = api(`${path}${path.includes("?") ? "&" : "?"}per_page=100&page=${page}`);
+    const body = api(`${path}&per_page=100&page=${page}`);
     total = body.total_count;
     runs.push(...body.workflow_runs);
-    if (body.workflow_runs.length < 100) break;
+    if (body.workflow_runs.length < 100 || runs.length >= total) break;
   }
-  return { runs, capped: total > runs.length };
+  return { runs, total, capped: total > runs.length };
 }
 
 /** The conclusions that make a run red; each is its own `status` filter in the API. */
@@ -94,23 +104,22 @@ function cell(text) {
 
 function repoReport(api, org, repo, since) {
   const lines = [`## ${repo}`, ""];
-  const window = `created=>=${since}`;
-  const total = api(`repos/${org}/${repo}/actions/runs?${window}&per_page=1`).total_count;
-  const listings = RED.map((status) => allRuns(api, `repos/${org}/${repo}/actions/runs?${window}&status=${status}`));
-  const failed = listings.flatMap((listing) => listing.runs);
-  const capped = listings.some((listing) => listing.capped);
+  const actions = `repos/${org}/${repo}/actions`;
+  const window = `${actions}/runs?created=>=${since}`;
+  const { runs, total, capped } = allRuns(api, window);
+  // Only a truncated window needs separate queries for each failure type.
+  const failures = RED.map((status) =>
+    capped ? allRuns(api, `${window}&status=${status}`) : { runs: runs.filter((run) => run.conclusion === status) },
+  );
+  const failed = failures.flatMap((listing) => listing.runs);
 
   // Each active workflow's latest run on main; a workflow that never runs on main (pull requests only) has none.
-  const workflows = [];
-  for (let page = 1; ; page++) {
-    const batch = api(`repos/${org}/${repo}/actions/workflows?per_page=100&page=${page}`).workflows;
-    workflows.push(...batch.filter((w) => w.state === "active"));
-    if (batch.length < 100) break;
-  }
+  const workflows = allPages((page) => api(`${actions}/workflows?per_page=100&page=${page}`).workflows);
   const latest = [];
   const missing = [];
   for (const workflow of workflows) {
-    const [run] = api(`repos/${org}/${repo}/actions/workflows/${workflow.id}/runs?branch=main&per_page=1`).workflow_runs;
+    if (workflow.state !== "active") continue;
+    const [run] = api(`${actions}/workflows/${workflow.id}/runs?branch=main&per_page=1`).workflow_runs;
     if (run) latest.push(run);
     else missing.push(cell(workflow.name ?? workflow.id));
   }
@@ -130,7 +139,7 @@ function repoReport(api, org, repo, since) {
   lines.push(
     `main: ${state.join("; ")}.`,
     "",
-    capped
+    failures.some((listing) => listing.capped)
       ? `Runs in the window: ${total}, failed: more than ${failed.length} (GitHub lists 1,000 per query; narrow --days for exact counts).`
       : `Runs in the window: ${total}, failed: ${failed.length} (${total ? ((failed.length / total) * 100).toFixed(1) : "0.0"}%).`,
     "",
@@ -147,13 +156,12 @@ function repoReport(api, org, repo, since) {
   }
 
   // A whole workflow can be re-run after it passed, so only a run whose first attempt was red counts.
-  const recent = allRuns(api, `repos/${org}/${repo}/actions/runs?${window}`);
-  const rerun = recent.runs
+  const rerun = runs
     .filter((run) => run.run_attempt > 1 && run.conclusion === "success")
-    .filter((run) => isRed(api(`repos/${org}/${repo}/actions/runs/${run.id}/attempts/1`).conclusion));
+    .filter((run) => isRed(api(`${actions}/runs/${run.id}/attempts/1`).conclusion));
   if (rerun.length > 0) {
     lines.push(
-      `Passed only on a re-run (likely flaky${recent.capped ? ", newest 1,000 runs only" : ""}): ${rerun
+      `Passed only on a re-run (likely flaky${capped ? ", newest 1,000 runs only" : ""}): ${rerun
         .map((run) => `[${cell(run.name)} ${run.created_at.slice(0, 10)}](${run.html_url}/attempts/1)`)
         .join(", ")}.`,
       "",
@@ -162,22 +170,12 @@ function repoReport(api, org, repo, since) {
   return { lines, red: red.length, unsettled: running.length + other.length, noData: latest.length === 0 || missing.length > 0 };
 }
 
-/** Every repository of the organization, page by page. */
-function orgRepos(api, org) {
-  const repos = [];
-  for (let page = 1; ; page += 1) {
-    const batch = api(`orgs/${org}/repos?per_page=100&type=all&page=${page}`);
-    repos.push(...batch);
-    if (batch.length < 100) return repos;
-  }
-}
-
 export function main(argv = process.argv.slice(2), now = new Date(), api = githubApi) {
   const { days, org, repos } = parseArgs(argv);
   const names =
     repos.length > 0
       ? repos
-      : orgRepos(api, org)
+      : allPages((page) => api(`orgs/${org}/repos?per_page=100&type=all&page=${page}`))
           .filter((repo) => !repo.archived)
           .map((repo) => repo.name)
           .sort();

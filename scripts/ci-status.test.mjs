@@ -35,6 +35,19 @@ function report(repos) {
   });
 }
 
+test("pagination follows full pages even when every item on them is archived or inactive", () => {
+  const output = main([], new Date(), (path) => {
+    const page = new URL(path, "https://api.github.com").searchParams.get("page");
+    if (path.startsWith("orgs/")) return page === "1" ? Array(100).fill({ archived: true }) : [{ name: "app" }];
+    if (path.includes("/workflows?"))
+      return { workflows: page === "1" ? Array(100).fill({ state: "disabled" }) : [{ state: "active", id: 9 }] };
+    if (path.includes("/workflows/")) assert.match(path, /workflows\/9\/runs/);
+    return { total_count: 0, workflow_runs: [] };
+  });
+  assert.match(output, /Missing main run data for: app\./);
+  assert.match(output, /may be PR-only\): 9/);
+});
+
 test("empty lists and absent main runs cannot signal success", () => {
   for (const input of [{}, { empty: [] }, { empty: [null] }]) assert.doesNotMatch(report(input), /green/);
   assert.match(report({ empty: [null] }), /no run data.*Job 0/);
@@ -70,7 +83,8 @@ function windowReport(runs, firstAttempts = {}) {
     const matches = status ? runs.filter((run) => run.conclusion === status) : runs;
     const page = Number(searchParams.get("page") ?? 1);
     const size = Number(searchParams.get("per_page"));
-    assert.ok(page >= 1 && page <= 10 && [1, 100].includes(size), path);
+    assert.ok(page >= 1 && page <= 10 && size === 100, path);
+    if (runs.length <= 1000) assert.equal(status, null, "the complete run list already contains every failure");
     return { total_count: matches.length, workflow_runs: matches.slice((page - 1) * size, page * size) };
   });
 }
@@ -134,6 +148,8 @@ test("a short second page still contributes failures and re-runs", () => {
 test("only truncated queries get a lower bound and a re-run warning", () => {
   const failures = Array.from({ length: 1000 }, (_, i) => run(i + 1, "failure"));
   assert.match(windowReport(failures), /failed: 1000 \(100\.0%\)/);
+  const exact = windowReport([run(0, "success"), ...failures]);
+  assert.match(exact, /Runs in the window: 1001, failed: 1000 \(99\.9%\)/);
   const capped = windowReport(
     [
       run(0, "success", { run_attempt: 2 }),
